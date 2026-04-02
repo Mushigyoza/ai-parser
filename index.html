@@ -1,0 +1,230 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+  <meta charset="UTF-8">
+  <title>AI批次考題解析工具</title>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+
+  <style>
+    body { font-family: Arial; padding: 20px; }
+    .box { border: 2px dashed #aaa; padding: 20px; margin-bottom: 20px; }
+    table { border-collapse: collapse; width: 100%; margin-top: 10px;}
+    td, th { border: 1px solid #ccc; padding: 6px; }
+    .matched { color: green; }
+    .no_answer { color: red; }
+  </style>
+</head>
+
+<body>
+
+<h2>📘 AI批次考題解析工具（Vercel版）</h2>
+
+<div class="box">
+  <input type="file" id="fileInput" multiple accept="application/pdf">
+  <br><br>
+
+  考試類型：
+  <select id="examType">
+    <option>高考</option>
+    <option>地方特考</option>
+  </select>
+
+  <br><br>
+  <button onclick="startProcess()">開始解析</button>
+</div>
+
+<h3>📊 結果</h3>
+<table>
+  <thead>
+    <tr>
+      <th>狀態</th>
+      <th>題號</th>
+      <th>題目</th>
+      <th>答案</th>
+    </tr>
+  </thead>
+  <tbody id="resultBody"></tbody>
+</table>
+
+<br>
+<button onclick="exportCSV()">匯出 CSV</button>
+
+<h3>🐞 Debug</h3>
+<div id="debug"></div>
+
+<script>
+
+// =====================
+// Debug
+// =====================
+function log(msg) {
+  document.getElementById("debug").innerHTML += "<div>" + msg + "</div>";
+}
+
+// =====================
+// 題號標準化
+// =====================
+function normalize(q) {
+  const map = {一:1, 二:2, 三:3, 四:4, 五:5, 六:6, 七:7, 八:8, 九:9, 十:10};
+
+  q = q.replace(/[().（）\s]/g, "").replace(/\.$/, "");
+
+  if (map[q]) return map[q].toString();
+
+  if (q.includes("十")) {
+    let [a,b] = q.split("十");
+    return ((map[a] || 1)*10 + (map[b] || 0)).toString();
+  }
+
+  return q;
+}
+
+// =====================
+// 檔名解析
+// =====================
+function parseFileName(name) {
+  return {
+    isAnswer: name.includes("ANS"),
+    year: name.substring(0,3),
+    subject: (name.match(/[\u4e00-\u9fa5]+/g) || []).join("")
+  };
+}
+
+// =====================
+// PDF解析
+// =====================
+async function extractText(file) {
+  const pdf = await pdfjsLib.getDocument(URL.createObjectURL(file)).promise;
+  let text = "";
+
+  for (let i = 1; i <= pdf.numPages; i++) {
+    const page = await pdf.getPage(i);
+    const content = await page.getTextContent();
+    text += content.items.map(i => i.str).join(" ");
+  }
+
+  return text;
+}
+
+// =====================
+// 呼叫 Vercel API
+// =====================
+async function callBackend(text, type) {
+  const res = await fetch("/api/parse", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json"
+    },
+    body: JSON.stringify({ text, type })
+  });
+
+  return await res.json();
+}
+
+// =====================
+// 主流程
+// =====================
+let finalData = [];
+
+async function startProcess() {
+
+  finalData = [];
+  document.getElementById("resultBody").innerHTML = "";
+  document.getElementById("debug").innerHTML = "";
+
+  const files = document.getElementById("fileInput").files;
+  const examType = document.getElementById("examType").value;
+
+  let questionMap = {};
+  let answerMap = {};
+
+  for (let file of files) {
+
+    log("解析：" + file.name);
+
+    let meta = parseFileName(file.name);
+    let text = await extractText(file);
+
+    // fallback 判斷
+    if (!meta.isAnswer && (text.includes("答案") || text.includes("解答"))) {
+      meta.isAnswer = true;
+    }
+
+    if (meta.isAnswer) {
+      let answers = await callBackend(text, "answer");
+
+      answers.forEach(a => {
+        answerMap[normalize(a.question_number)] = a.answer_text;
+      });
+
+    } else {
+      let questions = await callBackend(text, "question");
+
+      questions.forEach(q => {
+        questionMap[normalize(q.question_number)] = {
+          ...q,
+          year: meta.year,
+          subject: meta.subject,
+          exam_type: examType
+        };
+      });
+    }
+  }
+
+  // 合併
+  Object.keys(questionMap).forEach(qn => {
+    let q = questionMap[qn];
+    let ans = answerMap[qn] || null;
+
+    finalData.push({
+      ...q,
+      answer_text: ans,
+      status: ans ? "matched" : "no_answer"
+    });
+  });
+
+  renderTable();
+}
+
+// =====================
+// 顯示
+// =====================
+function renderTable() {
+  const tbody = document.getElementById("resultBody");
+
+  finalData.forEach(d => {
+    let row = `
+      <tr>
+        <td class="${d.status}">${d.status}</td>
+        <td>${d.question_number}</td>
+        <td>${d.question_text}</td>
+        <td>${d.answer_text || ""}</td>
+      </tr>
+    `;
+    tbody.innerHTML += row;
+  });
+}
+
+// =====================
+// 匯出CSV
+// =====================
+function exportCSV() {
+  let csv = "year,exam_type,subject,question_number,question_text,answer_text\n";
+
+  finalData.forEach(d => {
+    csv += `${d.year},${d.exam_type},${d.subject},${d.question_number},"${d.question_text}","${d.answer_text || ""}"\n`;
+  });
+
+  let blob = new Blob([csv], { type: "text/csv" });
+  let url = URL.createObjectURL(blob);
+
+  let a = document.createElement("a");
+  a.href = url;
+  a.download = "result.csv";
+  a.click();
+}
+
+</script>
+
+</body>
+</html>
